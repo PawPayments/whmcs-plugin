@@ -46,7 +46,7 @@ the on-chain payment confirms.
 - **Top-up currency** — a top-up is always issued in the client's own WHMCS
   currency (clients whose currency PawPayments does not support cannot use
   it), and the webhook is refused unless its `fiat_currency` matches.
-- Webhooks with `permanent_address_id` are silently acknowledged (200 OK).
+- Signed webhooks with `permanent_address_id` are silently acknowledged (200 OK).
 - **Payment-URL reuse** — the generated paywall link is cached for the invoice
   TTL in the `mod_pawpayments_invoice_cache` table, so re-opening an unpaid
   invoice reuses the same link instead of creating a new PawPayments invoice.

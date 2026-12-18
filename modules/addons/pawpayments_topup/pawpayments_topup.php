@@ -4,18 +4,12 @@ if (!defined("WHMCS")) die("This file cannot be accessed directly");
 
 require_once __DIR__ . '/../../gateways/pawpayments/pawpayments_common.php';
 
-const PAWPAYMENTS_SUPPORTED_FIATS = [
-    'USD', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'JPY', 'NZD', 'SGD', 'HKD',
-    'NGN', 'KRW', 'ILS', 'RON', 'ARS', 'INR', 'IDR', 'MXN', 'MYR', 'TRY',
-    'PLN', 'BRL', 'THB',
-];
-
 function pawpayments_topup_config()
 {
     return [
         'name' => 'PawPayments Crypto Deposit',
         'description' => 'Allows clients to add funds via cryptocurrency through PawPayments',
-        'version' => '2.1.1',
+        'version' => '2.2.0',
         'author' => 'PawPayments',
         'fields' => [
             'api_key' => [
@@ -28,7 +22,7 @@ function pawpayments_topup_config()
                 'FriendlyName' => 'API Base URL',
                 'Type' => 'text',
                 'Size' => '64',
-                'Default' => 'https://api.pawpayments.com',
+                'Default' => \PawPayments\Sdk\PawPaymentsClient::DEFAULT_BASE_URL,
             ],
         ],
     ];
@@ -72,7 +66,7 @@ function pawpayments_topup_credentials(?array $settings = null): array
     }
 
     $apiKey = (string) ($settings['api_key'] ?? '');
-    $baseUrl = (string) ($settings['api_base_url'] ?? '') ?: 'https://api.pawpayments.com';
+    $baseUrl = (string) ($settings['api_base_url'] ?? '') ?: \PawPayments\Sdk\PawPaymentsClient::DEFAULT_BASE_URL;
 
     if ($apiKey === '') {
         // WHMCS loads the gateway functions for callbacks, not for addon pages.
@@ -100,10 +94,6 @@ function pawpayments_topup_page(array $vars): array
 
 function pawpayments_topup_clientarea($vars)
 {
-    require_once __DIR__ . '/../../gateways/pawpayments/vendor/pawpayments/sdk/src/Exception/PawPaymentsApiException.php';
-    require_once __DIR__ . '/../../gateways/pawpayments/vendor/pawpayments/sdk/src/Version.php';
-    require_once __DIR__ . '/../../gateways/pawpayments/vendor/pawpayments/sdk/src/PawPaymentsClient.php';
-
     $credentials = pawpayments_topup_credentials($vars);
 
     $clientId = (int) $_SESSION['uid'];
@@ -120,7 +110,7 @@ function pawpayments_topup_clientarea($vars)
     }
 
     $currency = pawpayments_client_currency($clientId);
-    if (!in_array($currency, PAWPAYMENTS_SUPPORTED_FIATS, true)) {
+    if (!\PawPayments\Sdk\Invoice::supportsFiat($currency)) {
         return pawpayments_topup_page([
             'unsupported' => true,
             'error' => 'Crypto deposits are not available for your account currency'

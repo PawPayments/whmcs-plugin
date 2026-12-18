@@ -2,10 +2,6 @@
 
 if (!defined("WHMCS")) die("This file cannot be accessed directly");
 
-require_once __DIR__ . '/pawpayments/vendor/pawpayments/sdk/src/Exception/PawPaymentsApiException.php';
-require_once __DIR__ . '/pawpayments/vendor/pawpayments/sdk/src/Version.php';
-require_once __DIR__ . '/pawpayments/vendor/pawpayments/sdk/src/PawPaymentsClient.php';
-require_once __DIR__ . '/pawpayments/vendor/pawpayments/sdk/src/Webhook.php';
 require_once __DIR__ . '/pawpayments/pawpayments_common.php';
 
 function pawpayments_MetaData()
@@ -35,15 +31,20 @@ function pawpayments_config()
             'FriendlyName' => 'API Base URL',
             'Type' => 'text',
             'Size' => '64',
-            'Default' => 'https://api.pawpayments.com',
-            'Description' => 'PawPayments API base URL (default: https://api.pawpayments.com)',
+            'Default' => \PawPayments\Sdk\PawPaymentsClient::DEFAULT_BASE_URL,
+            'Description' => 'PawPayments API base URL (default: ' . \PawPayments\Sdk\PawPaymentsClient::DEFAULT_BASE_URL . ')',
         ],
         'default_ttl' => [
             'FriendlyName' => 'Invoice TTL (seconds)',
             'Type' => 'text',
             'Size' => '10',
-            'Default' => '3600',
-            'Description' => 'Time-to-live for payment invoices in seconds',
+            'Default' => (string) \PawPayments\Sdk\Invoice::TTL_DEFAULT,
+            'Description' => sprintf(
+                'Time-to-live for payment invoices in seconds: %d to %d (empty: %d)',
+                \PawPayments\Sdk\Invoice::TTL_MIN,
+                \PawPayments\Sdk\Invoice::TTL_MAX,
+                \PawPayments\Sdk\Invoice::TTL_DEFAULT
+            ),
         ],
         'webhook_urls' => [
             'FriendlyName' => 'Webhook URLs (info)',
@@ -60,8 +61,9 @@ if (!defined('PAWPAYMENTS_CACHE_TABLE')) {
 function pawpayments_link($params)
 {
     $apiKey = $params['api_key'];
-    $baseUrl = $params['api_base_url'] ?: 'https://api.pawpayments.com';
-    $ttl = (int) ($params['default_ttl'] ?: 3600);
+    $baseUrl = (string) ($params['api_base_url'] ?? ''); // empty: the SDK's default
+    // Within the API's bounds: an out-of-range setting must not fail every invoice.
+    $ttl = \PawPayments\Sdk\Invoice::ttl((string) ($params['default_ttl'] ?? ''));
 
     $invoiceId = $params['invoiceid'];
     $amount = $params['amount'];

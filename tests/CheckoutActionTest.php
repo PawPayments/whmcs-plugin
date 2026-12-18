@@ -5,7 +5,7 @@ use PHPUnit\Framework\TestCase;
 /**
  * pawpayments_checkout_action(): what the checkout callback books on invoice
  * #42. Unless a test says otherwise the client pays in USD, 100.00 is due, and
- * PawPayments invoice po1 was issued for that by this plugin.
+ * PawPayments invoice po1 was issued for that by this plugin's checkout flow.
  */
 class CheckoutActionTest extends TestCase
 {
@@ -20,6 +20,7 @@ class CheckoutActionTest extends TestCase
             'fiat_amount' => 100.0,
             'initial_fiat_amount' => 100.0,
             'fiat_currency' => 'USD',
+            'metadata' => ['source' => 'whmcs', 'flow' => 'checkout', 'client_id' => '7'],
         ];
     }
 
@@ -265,6 +266,30 @@ class CheckoutActionTest extends TestCase
             'high_risk' => ['high_risk', 'Unknown status: high_risk'],
             'expired' => ['expired', 'Unknown status: expired'],
             'empty' => ['', 'Unknown status: '],
+        ];
+    }
+
+    // ─── a webhook issued for the other callback ───────────────────────────
+
+    /** @dataProvider foreignFlows */
+    public function testWebhookOfAnotherFlowBooksNothing($metadata, string $flow): void
+    {
+        // A paid top-up of client 42 replayed at the checkout callback: never
+        // booked on invoice #42, even with no record for it and enough paid to
+        // cover what the invoice owes.
+        $action = $this->act($this->paid(['metadata' => $metadata]), null);
+
+        $this->assertNull($action['book']);
+        $this->assertSame([409, 'Not a checkout payment'], [$action['http'], $action['body']]);
+        $this->assertSame("Not applied: PawPayments invoice po1 was issued by the '{$flow}' flow, not the checkout", $action['log']);
+    }
+
+    public function foreignFlows(): array
+    {
+        return [
+            'top-up' => [['source' => 'whmcs', 'flow' => 'topup', 'client_id' => '42'], 'topup'],
+            'no flow' => [['source' => 'whmcs'], ''],
+            'no metadata' => [null, ''],
         ];
     }
 

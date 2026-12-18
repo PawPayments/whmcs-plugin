@@ -2,6 +2,14 @@
 
 The section of each version is the text of its GitHub Release.
 
+## 2.2.0 — 2026-12-18
+
+- Crypto Deposit addon: a deposit is credited only when its amount is a plain decimal number; one written otherwise, such as "1e3" or "12,50", is refused and logged (it was credited as 1000 or 12).
+- The checkout and Crypto Deposit callbacks each accept only notifications for their own payments: an invoice payment is never credited as a deposit, and a deposit is never booked on an invoice (answered 409).
+- A signed notification whose body is not a JSON object is answered 400; it was an error 500, which the sender retried.
+- An "Invoice TTL" outside what PawPayments accepts (5 minutes to 24 hours) is used as the nearest of the two, and one that is not a number as an hour; such a setting made every payment link fail.
+- Bundled PHP SDK 2.2.0.
+
 ## 2.1.1 — 2026-10-11
 
 - Payments are checked against the PawPayments invoice they were made for, including partial payments and "Convert To For Processing".

@@ -10,38 +10,45 @@
 
 if (!defined("WHMCS")) die("This file cannot be accessed directly");
 
-require_once __DIR__ . '/vendor/pawpayments/sdk/src/Webhook.php';
+// The bundled PawPayments PHP SDK, for the gateway, both callbacks and the addon.
+require_once __DIR__ . '/vendor/pawpayments/sdk/src/autoload.php';
 
 /** Statuses of a checkout webhook that may book money on the invoice. */
-const PAWPAYMENTS_SETTLING_STATUSES = ['success', 'paid_over', 'cancelled'];
+define('PAWPAYMENTS_SETTLING_STATUSES', array_merge(\PawPayments\Sdk\Webhook::PAID_STATUSES, ['cancelled']));
+
+/**
+ * The producer a webhook was issued by, from the `metadata.flow` both sign into
+ * the invoice: `checkout` (the gateway, `extra` = WHMCS invoice id) or `topup`
+ * (the addon, `extra` = client id); '' when absent. Both callbacks verify the
+ * same key on a default install (the addon inherits the gateway's), so each
+ * must refuse a body issued for the other: replayed at the wrong callback, a
+ * paid checkout would also be credited as balance, and a top-up would be booked
+ * on whichever invoice shares the client's id.
+ */
+function pawpayments_webhook_flow(array $payload): string
+{
+    $metadata = $payload['metadata'] ?? null;
+    return is_array($metadata) ? (string) ($metadata['flow'] ?? '') : '';
+}
 
 /**
  * Checks a webhook request: [$payload, 0, ''] for a signed PawPayments webhook
- * to act on, else [null, $httpCode, $body] to answer with — 503 while $apiKey
- * is empty (an empty HMAC key makes any signature computable), 400/401 for a
- * body or signature that is not a PawPayments webhook, and 200 with no action
- * for permanent-address deposits.
+ * to act on, else [null, $httpCode, $body] to answer with — what
+ * Webhook::verifyInvoiceRequest() refuses (503 while $apiKey is empty, 400 for
+ * an empty body or a signed one that is not a JSON object, 401 for a missing
+ * or wrong signature), and 200 with no action for permanent-address deposits.
  *
  * @return array{0: ?array, 1: int, 2: string}
  */
 function pawpayments_verify_webhook(string $apiKey, string $rawBody, string $signature): array
 {
-    if ($apiKey === '') {
-        return [null, 503, 'Gateway not configured'];
-    }
-    if ($rawBody === '') {
-        return [null, 400, 'Empty body'];
-    }
-    if (!\PawPayments\Sdk\Webhook::verifyRawBody($rawBody, $signature, $apiKey)) {
-        return [null, 401, 'Invalid signature'];
+    try {
+        $payload = \PawPayments\Sdk\Webhook::verifyInvoiceRequest($rawBody, $signature, $apiKey);
+    } catch (\PawPayments\Sdk\Exception\WebhookVerificationException $e) {
+        return [null, $e->getHttpStatus(), $e->getMessage()];
     }
 
-    $payload = \PawPayments\Sdk\Webhook::parsePayload($rawBody);
-    if (!empty($payload['permanent_address_id'])) {
-        return [null, 200, ''];
-    }
-
-    return [$payload, 0, ''];
+    return $payload === null ? [null, 200, ''] : [$payload, 0, ''];
 }
 
 /**
@@ -53,7 +60,7 @@ function pawpayments_verified_payload(string $apiKey): array
     [$payload, $httpCode, $body] = pawpayments_verify_webhook(
         $apiKey,
         (string) file_get_contents('php://input'),
-        (string) ($_SERVER['HTTP_X_PAW_SIGNATURE'] ?? '')
+        \PawPayments\Sdk\Webhook::requestSignature()
     );
     if ($payload === null) {
         http_response_code($httpCode);
@@ -102,6 +109,16 @@ function pawpayments_checkout_action(
     $orderId = (string) ($payload['order_id'] ?? '');
     $noop = ['book' => null, 'http' => 200, 'body' => 'OK'];
 
+    $flow = pawpayments_webhook_flow($payload);
+    if ($flow !== 'checkout') {
+        return [
+            'book' => null,
+            'http' => 409,
+            'body' => 'Not a checkout payment',
+            'log' => "Not applied: PawPayments invoice {$orderId} was issued by the '{$flow}' flow, not the checkout",
+        ];
+    }
+
     if ($issued !== null && (int) $issued['invoice_id'] !== $invoiceId) {
         return [
             'book' => null,
@@ -122,50 +139,49 @@ function pawpayments_checkout_action(
         $rate = 1.0;
     }
 
-    switch ($status) {
-        case 'success':
-        case 'paid_over':
-            if ($issuedFor === null || !\PawPayments\Sdk\Webhook::coversAmount($payload, $currency, $issuedFor)) {
-                return [
-                    'book' => null,
-                    'http' => 409,
-                    'body' => 'Amount or currency does not match the invoice',
-                    'log' => sprintf(
-                        'Not applied: PawPayments invoice %s was issued for %s %s, expected %s %s',
-                        $orderId,
-                        $payload['initial_fiat_amount'] ?? '?',
-                        $payload['fiat_currency'] ?? '?',
-                        $issuedFor ?? '?',
-                        $currency
-                    ),
-                ];
-            }
-            // `fiat_amount` is what the deposit was worth when credited (live
-            // rate, net of commission); on a settled invoice it can land a
-            // fraction under the amount the invoice was issued for, and booking
-            // that would leave the invoice Unpaid over cents. Also booked on an
-            // invoice meanwhile paid another way: WHMCS turns the surplus into
-            // client credit, so the crypto the merchant received stays on record.
-            $paid = max((float) ($payload['fiat_amount'] ?? 0), (float) ($payload['initial_fiat_amount'] ?? 0));
-            $due = round(round($paid * $rate, 2) - $booked, 2);
-            if ($due < 0.01) {
-                return $noop + ['log' => 'Already recorded (repeated delivery), not applied again'];
-            }
+    if (in_array($status, \PawPayments\Sdk\Webhook::PAID_STATUSES, true)) {
+        if ($issuedFor === null || !\PawPayments\Sdk\Webhook::coversAmount($payload, $currency, $issuedFor)) {
             return [
-                'book' => $due,
-                'http' => 200,
-                'body' => 'OK',
-                'log' => $booked > 0 ? "Successful: {$due} added to the {$booked} already booked for it" : 'Successful',
+                'book' => null,
+                'http' => 409,
+                'body' => 'Amount or currency does not match the invoice',
+                'log' => sprintf(
+                    'Not applied: PawPayments invoice %s was issued for %s %s, expected %s %s',
+                    $orderId,
+                    $payload['initial_fiat_amount'] ?? '?',
+                    $payload['fiat_currency'] ?? '?',
+                    $issuedFor ?? '?',
+                    $currency
+                ),
             ];
+        }
+        // The issued amount, or more for `paid_over` (Webhook::settledAmount():
+        // a `fiat_amount` a fraction under it would leave the invoice Unpaid
+        // over cents). Also booked on an invoice meanwhile paid another way:
+        // WHMCS turns the surplus into client credit, so the crypto the
+        // merchant received stays on record.
+        $paid = \PawPayments\Sdk\Webhook::settledAmount($payload);
+        $due = round(round($paid * $rate, 2) - $booked, 2);
+        if ($due < 0.01) {
+            return $noop + ['log' => 'Already recorded (repeated delivery), not applied again'];
+        }
+        return [
+            'book' => $due,
+            'http' => 200,
+            'body' => 'OK',
+            'log' => $booked > 0 ? "Successful: {$due} added to the {$booked} already booked for it" : 'Successful',
+        ];
+    }
 
+    switch ($status) {
         case 'partially_paid':
             return $noop + ['log' => 'Pending'];
 
         case 'cancelled':
             // An expired invoice the client paid in part: the merchant keeps the
             // partial, so it is booked as a partial payment of the invoice.
-            $partial = (float) ($payload['fiat_amount'] ?? 0);
-            if ($partial <= 0) {
+            $partial = \PawPayments\Sdk\Webhook::keptPartialAmount($payload);
+            if ($partial === null) {
                 return $noop + ['log' => 'Unsuccessful'];
             }
             $partialCurrency = strtoupper((string) ($payload['fiat_currency'] ?? ''));
@@ -216,16 +232,26 @@ function pawpayments_topup_action(array $payload, callable $clientCurrency): arr
     $none = ['credit' => null, 'currency' => null, 'client_id' => $clientId];
 
     $status = (string) ($payload['status'] ?? '');
-    if ($status !== 'success' && $status !== 'paid_over') {
+    if (!in_array($status, \PawPayments\Sdk\Webhook::PAID_STATUSES, true)) {
         return $none + ['http' => 200, 'body' => 'OK', 'log' => null];
     }
     if (!$clientId || (string) ($payload['order_id'] ?? '') === '') {
         return $none + ['http' => 400, 'body' => 'Missing client ID or order_id', 'log' => null];
     }
 
-    // Only `fiat_amount` is a fiat value; `amount` is the crypto amount.
-    $fiatAmount = (float) ($payload['fiat_amount'] ?? 0);
-    if ($fiatAmount <= 0) {
+    $flow = pawpayments_webhook_flow($payload);
+    if ($flow !== 'topup') {
+        return $none + [
+            'http' => 409,
+            'body' => 'Not a top-up payment',
+            'log' => "Topup Rejected: PawPayments invoice {$payload['order_id']} was issued by the '{$flow}' flow, not the top-up",
+        ];
+    }
+
+    // Only `fiat_amount` is a fiat value; `amount` is the crypto amount. Read by
+    // the SDK's amount rule: text such as '1e3' or '12,50' is no amount.
+    $fiatAmount = \PawPayments\Sdk\Webhook::fiatAmount($payload);
+    if ($fiatAmount === null || $fiatAmount <= 0) {
         return $none + ['http' => 200, 'body' => 'Rejected', 'log' => 'Topup Rejected: missing fiat_amount'];
     }
 

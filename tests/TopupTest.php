@@ -24,7 +24,10 @@ class TopupTest extends TestCase
             return $clientCurrency;
         };
 
-        return pawpayments_topup_action($payload + ['order_id' => 'po1', 'extra' => '42'], $lookup);
+        return pawpayments_topup_action(
+            $payload + ['order_id' => 'po1', 'extra' => '42', 'metadata' => ['source' => 'whmcs', 'flow' => 'topup', 'client_id' => '42']],
+            $lookup
+        );
     }
 
     // ─── pawpayments_topup_action ───────────────────────────────────────────
@@ -107,6 +110,60 @@ class TopupTest extends TestCase
             'absent (crypto amount only)' => [['amount' => 0.001]],
             'zero' => [['fiat_amount' => 0]],
             'negative' => [['fiat_amount' => -5]],
+        ];
+    }
+
+    /** @dataProvider fiatAmountsThatAreNoAmount */
+    public function testFiatAmountIsReadByTheSdksAmountRule($fiatAmount): void
+    {
+        // (float) took '1e3' for 1000 and '12,50' for 12: the credit is what
+        // Webhook::fiatAmount() reads, or nothing.
+        $action = $this->act(['status' => 'success', 'fiat_amount' => $fiatAmount, 'fiat_currency' => 'USD']);
+
+        $this->assertNull($action['credit']);
+        $this->assertSame([200, 'Rejected'], [$action['http'], $action['body']]);
+        $this->assertSame('Topup Rejected: missing fiat_amount', $action['log']);
+        $this->assertSame([], $this->lookups);
+    }
+
+    public function fiatAmountsThatAreNoAmount(): array
+    {
+        return [
+            'exponent' => ['1e3'],
+            'decimal comma' => ['12,50'],
+            'hex' => ['0x10'],
+            'trailing letters' => ['25abc'],
+            'boolean' => [true],
+        ];
+    }
+
+    public function testFiatAmountAsDecimalTextIsCredited(): void
+    {
+        $action = $this->act(['status' => 'success', 'fiat_amount' => ' 12.50 ', 'fiat_currency' => 'USD']);
+
+        $this->assertSame(12.5, $action['credit']);
+    }
+
+    /** @dataProvider foreignFlows */
+    public function testWebhookOfAnotherFlowCreditsNothing($metadata, string $flow): void
+    {
+        // A paid checkout of WHMCS invoice #42 replayed at the top-up callback:
+        // `extra` is then an invoice id, and crediting it would turn money
+        // already booked on that invoice into balance of client 42 as well.
+        $action = $this->act(['status' => 'success', 'fiat_amount' => 90.0, 'fiat_currency' => 'USD', 'metadata' => $metadata]);
+
+        $this->assertNull($action['credit']);
+        $this->assertSame([409, 'Not a top-up payment'], [$action['http'], $action['body']]);
+        $this->assertSame("Topup Rejected: PawPayments invoice po1 was issued by the '{$flow}' flow, not the top-up", $action['log']);
+        $this->assertSame([], $this->lookups);
+    }
+
+    public function foreignFlows(): array
+    {
+        return [
+            'checkout' => [['source' => 'whmcs', 'flow' => 'checkout', 'client_id' => '7'], 'checkout'],
+            'no flow' => [['source' => 'whmcs'], ''],
+            'no metadata' => [null, ''],
         ];
     }
 

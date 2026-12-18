@@ -59,10 +59,33 @@ class VerifyWebhookTest extends TestCase
         ];
     }
 
+    /** @dataProvider signedBodiesThatAreNotAPayload */
+    public function testSignedBodyThatIsNotAJsonObjectAnswers400(string $body): void
+    {
+        // Was an uncaught parse error (a 500 the gateway kept retrying), or a
+        // JSON array taken for a payload.
+        $this->assertSame([null, 400, 'Invalid JSON'], pawpayments_verify_webhook(self::KEY, $body, $this->sign($body)));
+    }
+
+    public function signedBodiesThatAreNotAPayload(): array
+    {
+        return ['not JSON' => ['nope'], 'a JSON array' => ['[{"order_id":"abc"}]'], 'a JSON string' => ['"abc"']];
+    }
+
     public function testPermanentAddressDepositIsAcknowledgedWithoutAction(): void
     {
         $body = '{"order_id":"abc","status":"success","permanent_address_id":"pa1"}';
 
         $this->assertSame([null, 200, ''], pawpayments_verify_webhook(self::KEY, $body, $this->sign($body)));
+    }
+
+    public function testPermanentAddressDepositIsVerifiedBeforeItIsAcknowledged(): void
+    {
+        $body = '{"order_id":"abc","status":"success","permanent_address_id":"pa1"}';
+
+        $this->assertSame(
+            [null, 401, 'Invalid signature'],
+            pawpayments_verify_webhook(self::KEY, $body, $this->sign($body, 'someone_elses_key'))
+        );
     }
 }
